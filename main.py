@@ -1,0 +1,517 @@
+#!/usr/bin/env python3
+"""
+Optionen-Strategie Dashboard (Broken Wing Butterfly)
+- Lädt die VOLLSTAENDIGE Optionen-Kette von finance.yahoo.com (alle Ablaufdaten, Calls+Puts)
+- Berechnet Delta und Gamma via Black-Scholes (fehlen in den Yahoo-Daten)
+- Layout orientiert an /home/hermes/stock-dashboard/dashboard_ticker.py
+"""
+import warnings
+warnings.filterwarnings('ignore')
+
+import yfinance as yf
+import pandas as pd
+import numpy as np
+import math
+import html
+from datetime import datetime
+
+from dash import Dash, dcc, html, Input, Output, State
+import dash_bootstrap_components as dbc
+from dash import dash_table
+import plotly.graph_objects as go
+from scipy.stats import norm
+
+R_FREE = 0.04  # Fallback risikofreier Zins
+
+# ----------------- Black-Scholes Greeks -----------------
+def bs_greeks(S, K, T, r, sigma, opt='call'):
+    """Delta und Gamma nach Black-Scholes. sigma als Dezimalzahl (0.30 = 30%)."""
+    if T <= 0 or sigma is None or sigma <= 0 or S <= 0 or K <= 0:
+        return None, None
+    d1 = (math.log(S / K) + (r + 0.5 * sigma ** 2) * T) / (sigma * math.sqrt(T))
+    if opt == 'call':
+        delta = norm.cdf(d1)
+    else:
+        delta = norm.cdf(d1) - 1.0
+    gamma = norm.pdf(d1) / (S * sigma * math.sqrt(T))
+    return delta, gamma
+
+# ----------------- Datenabruf (komplette Kette + Greeks) -----------------
+_chain_cache = {}
+_meta_cache = {}
+
+def fetch_option_chain_with_greeks(ticker):
+    """Komplette Optionen-Kette (alle Expiries) laden, Delta/Gamma je Kontrakt berechnen."""
+    if ticker in _chain_cache:
+        return _chain_cache[ticker]
+    ticker_obj = yf.Ticker(ticker)
+    info = ticker_obj.info
+    spot = info.get('currentPrice')
+    if spot is None:
+        hist = ticker_obj.history(period='1d')
+        spot = float(hist['Close'].iloc[-1])
+    r = info.get('riskFreeRate', R_FREE) or R_FREE
+
+    contracts = []
+    expiries = list(ticker_obj.options)
+    for exp in expiries:
+        try:
+            chain = ticker_obj.option_chain(exp)
+            T = (datetime.strptime(exp, '%Y-%m-%d') - datetime.now()).total_seconds() / (365.0 * 24 * 3600)
+            for right, df in (('CALL', chain.calls), ('PUT', chain.puts)):
+                for _, row in df.iterrows():
+                    sigma = row['impliedVolatility']
+                    if sigma is None or sigma <= 0 or T <= 0:
+                        continue
+                    delta, gamma = bs_greeks(spot, row['strike'], T, r, sigma, right.lower())
+                    mid = (row['bid'] + row['ask']) / 2 if (row['bid'] + row['ask']) > 0 else row['lastPrice']
+                    contracts.append({
+                        'ticker': ticker, 'expiry': exp, 'right': right,
+                        'strike': float(row['strike']),
+                        'lastPrice': float(row['lastPrice']),
+                        'bid': float(row['bid']), 'ask': float(row['ask']), 'mid': float(mid),
+                        'delta': delta, 'gamma': gamma, 'iv': float(sigma),
+                        'volume': row['volume'], 'openInterest': row['openInterest'],
+                    })
+        except Exception:
+            continue
+    _chain_cache[ticker] = contracts
+    _meta_cache[ticker] = {'spot': float(spot), 'r': float(r), 'expiries': expiries}
+    return contracts
+
+def get_meta(ticker):
+    if ticker not in _meta_cache:
+        fetch_option_chain_with_greeks(ticker)
+    return _meta_cache.get(ticker, {'spot': None, 'r': R_FREE, 'expiries': []})
+
+# Startup: erstmalige Ladung fuer AAPL (waermt Cache + initiale UI)
+initial_data = fetch_option_chain_with_greeks('AAPL')
+INITIAL_META = get_meta('AAPL')
+INITIAL_EXPIRY_OPTIONS = [{'label': e, 'value': e} for e in INITIAL_META['expiries']]
+WING_OPTIONS = [{'label': str(i), 'value': i} for i in range(1, 9)]
+
+# ----------------- App -----------------
+app = Dash(__name__, external_stylesheets=[dbc.themes.BOOTSTRAP], suppress_callback_exceptions=True)
+
+def chain_table_columns():
+    return [
+        {'name': 'Strike', 'id': 'strike'},
+        {'name': 'Last', 'id': 'price'},
+        {'name': 'Mid', 'id': 'mid'},
+        {'name': 'IV', 'id': 'iv'},
+        {'name': 'Delta', 'id': 'delta'},
+        {'name': 'Gamma', 'id': 'gamma'},
+        {'name': 'Volume', 'id': 'volume'},
+        {'name': 'OI', 'id': 'oi'},
+    ]
+
+def _safe_int(v):
+    """Int-Konvertierung robust gegen None/NaN."""
+    try:
+        if v is None or (isinstance(v, float) and math.isnan(v)):
+            return 0
+        return int(v)
+    except (TypeError, ValueError):
+        return 0
+
+
+def fmt_chain_rows(contracts):
+    rows = []
+    for c in contracts:
+        rows.append({
+            'strike': f"{c['strike']:.2f}",
+            'price': f"{c['lastPrice']:.2f}",
+            'mid': f"{c['mid']:.2f}",
+            'iv': f"{c['iv']*100:.1f}%",
+            'delta': f"{c['delta']:.4f}" if c['delta'] is not None else '-',
+            'gamma': f"{c['gamma']:.6f}" if c['gamma'] is not None else '-',
+            'volume': _safe_int(c['volume']),
+            'oi': _safe_int(c['openInterest']),
+        })
+    return rows
+
+app.layout = dbc.Container([
+    # Header
+    dbc.Row([
+        dbc.Col([
+            html.H2('Optionen-Strategie Dashboard', className='text-center mb-1'),
+            html.P('Komplette Yahoo-Finance Optionen-Kette | Delta & Gamma via Black-Scholes',
+                   className='text-center text-muted small'),
+        ], width=12),
+    ], className='mb-3'),
+
+    # Ticker input row
+    dbc.Row([
+        dbc.Col([dbc.Label('Ticker Symbol (Yahoo Finance):', html_for='ticker-input', width='auto')], width='auto'),
+        dbc.Col([dcc.Input(id='ticker-input', type='text', value='AAPL',
+                           placeholder='z.B. AAPL', debounce=True, style={'width': '100%'})], width=3),
+        dbc.Col([dbc.Button('Daten aktualisieren', id='btn-refresh', color='primary', className='w-100')], width='auto'),
+        dbc.Col([html.Div(id='spot-display', className='text-muted small text-center', children='Aktie: -')],
+                 width='auto'),
+    ], className='mb-4', align='end'),
+
+    # KPI cards
+    dbc.Row(id='kpi-cards', className='mb-4'),
+
+    dbc.Tabs([
+        # Tab 1: Optionen-Kette
+        dbc.Tab(label='📊 Optionen Kette', tab_id='tab-options', children=[
+            dbc.Row([
+                dbc.Col([dcc.Dropdown(id='dropdown-expiration', options=INITIAL_EXPIRY_OPTIONS,
+                                      value=INITIAL_META['expiries'][0] if INITIAL_META['expiries'] else None,
+                                      placeholder='Ablaufdatum', clearable=False)], width=4),
+                dbc.Col([dcc.RadioItems(id='radio-call-put',
+                                        options=[{'label': ' Calls', 'value': 'CALL'}, {'label': ' Puts', 'value': 'PUT'}],
+                                        value='CALL', inline=True)], width=4),
+            ], className='mt-3'),
+            dbc.Row([
+                dbc.Col([dash_table.DataTable(id='table-calls', columns=chain_table_columns(), data=[],
+                                               page_size=12, sort_action='native',
+                                               style_table={'overflowX': 'auto'},
+                                               style_cell={'textAlign': 'left', 'padding': '5px'},
+                                               style_header={'fontWeight': 'bold'})], width=6),
+                dbc.Col([dash_table.DataTable(id='table-puts', columns=chain_table_columns(), data=[],
+                                               page_size=12, sort_action='native',
+                                               style_table={'overflowX': 'auto'},
+                                               style_cell={'textAlign': 'left', 'padding': '5px'},
+                                               style_header={'fontWeight': 'bold'})], width=6),
+            ], className='mt-3 mb-4'),
+            dbc.Row([
+                dbc.Col([dcc.Graph(id='chart-chain')], width=6),
+                dbc.Col([dcc.Graph(id='chart-greeks')], width=6),
+            ]),
+        ]),
+
+        # Tab 2: Broken Wing Butterfly (Puts)
+        dbc.Tab(label='🦋 Butterfly Broken Wing', tab_id='tab-butterfly', children=[
+            dbc.Row([
+                dbc.Col([dbc.Label('Expiration:', html_for='bw-expiration-dropdown', width='auto'),
+                         dcc.Dropdown(id='bw-expiration-dropdown', options=INITIAL_EXPIRY_OPTIONS,
+                                      value=INITIAL_META['expiries'][0] if INITIAL_META['expiries'] else None,
+                                      placeholder='Expiration', clearable=False)], width=4),
+                dbc.Col([dbc.Label('Oberer Flügel (Strikes K_mid -> K_high):', html_for='bw-wing-a-dropdown', width='auto'),
+                         dcc.Dropdown(id='bw-wing-a-dropdown', options=WING_OPTIONS, value=2, clearable=False)], width=4),
+                dbc.Col([dbc.Label('Unterer Flügel (Strikes K_low -> K_mid):', html_for='bw-wing-b-dropdown', width='auto'),
+                         dcc.Dropdown(id='bw-wing-b-dropdown', options=WING_OPTIONS, value=4, clearable=False)], width=4),
+            ], className='mt-3'),
+            html.P('Struktur: +1 Put K_high | -2 Puts K_mid | +1 Put K_low (Put Broken Wing Butterfly). '
+                   'Debit = Mid(K_high) + Mid(K_low) - 2*Mid(K_mid). Scan ueber alle Strikes des Expirys.',
+                   className='text-muted small'),
+            dbc.Row([
+                dbc.Col([dcc.Graph(id='chart-butterfly')], width=12),
+            ], className='mt-3'),
+            dbc.Row([
+                dbc.Col([dash_table.DataTable(
+                    id='table-butterfly',
+                    columns=[
+                        {'name': 'K Low', 'id': 'k_low'},
+                        {'name': 'K Mid', 'id': 'k_mid'},
+                        {'name': 'K High', 'id': 'k_high'},
+                        {'name': 'Upper Wing', 'id': 'wing_up'},
+                        {'name': 'Lower Wing', 'id': 'wing_low'},
+                        {'name': 'Debit', 'id': 'debit'},
+                        {'name': 'Max Profit', 'id': 'max_profit'},
+                        {'name': 'Max Loss', 'id': 'max_loss'},
+                        {'name': 'BE Low', 'id': 'be_low'},
+                        {'name': 'BE High', 'id': 'be_high'},
+                        {'name': 'R/R', 'id': 'rr'},
+                    ],
+                    data=[], page_size=15, sort_action='native',
+                    style_table={'overflowX': 'auto'},
+                    style_cell={'textAlign': 'left', 'padding': '5px'},
+                    style_header={'fontWeight': 'bold'})], width=12),
+            ], className='mt-3'),
+        ]),
+    ], className='mb-4'),
+
+    # Footer
+    dbc.Row([
+        dbc.Col([
+            html.Hr(),
+            html.P('Daten via yfinance (finance.yahoo.com, inoffiziell). Delta/Gamma eigens berechnet '
+                   '(Black-Scholes, r aus Yahoo-Info bzw. 4% Fallback). Keine Anlageberatung.',
+                   className='text-muted small text-center'),
+        ], width=12),
+    ]),
+], fluid=True)
+
+# ----------------- Callbacks -----------------
+@app.callback(
+    Output('kpi-cards', 'children'),
+    Output('dropdown-expiration', 'options'),
+    Output('dropdown-expiration', 'value'),
+    Output('bw-expiration-dropdown', 'options'),
+    Output('bw-expiration-dropdown', 'value'),
+    Input('ticker-input', 'value'),
+    Input('btn-refresh', 'n_clicks'),
+    State('ticker-input', 'value'),
+    prevent_initial_call=True,
+)
+def load_ticker_data(ticker, n_clicks, state_ticker):
+    """Zentrale Datenladung: komplette Kette holen, KPIs + Expiry-Dropdowns setzen."""
+    ticker = state_ticker or ticker
+    if not ticker:
+        return [], [], None, [], None
+    try:
+        _chain_cache.pop(ticker, None)  # Refresh erzwingen
+        contracts = fetch_option_chain_with_greeks(ticker)
+        meta = get_meta(ticker)
+        exp_opts = [{'label': e, 'value': e} for e in meta['expiries']]
+        first_exp = meta['expiries'][0] if meta['expiries'] else None
+        cards = [
+            ('Kurs', f"${meta['spot']:.2f}" if meta['spot'] else 'N/A', 'primary'),
+            ('Kontrakte (Kette)', f"{len(contracts):,}", 'info'),
+            ('Ablaufdaten', f"{len(meta['expiries'])}", 'secondary'),
+            ('Stand', datetime.now().strftime('%d.%m.%Y %H:%M'), 'success'),
+        ]
+        kpis = dbc.Row([
+            dbc.Col(dbc.Card([dbc.CardBody([
+                html.H6(t, className='card-title text-muted small mb-1'),
+                html.H4(v, className='card-text mb-0'),
+            ])], color=c, outline=True, className='h-100'), width=3, className='mb-2')
+            for t, v, c in cards
+        ])
+        return kpis, exp_opts, first_exp, exp_opts, first_exp
+    except Exception:
+        return [], [], None, [], None
+
+@app.callback(
+    Output('table-calls', 'data'),
+    Output('table-puts', 'data'),
+    Input('dropdown-expiration', 'value'),
+    State('ticker-input', 'value'),
+)
+def update_tables(exp_date, ticker):
+    if not ticker or not exp_date:
+        return [], []
+    contracts = fetch_option_chain_with_greeks(ticker)
+    calls = [c for c in contracts if c['right'] == 'CALL' and c['expiry'] == exp_date]
+    puts = [c for c in contracts if c['right'] == 'PUT' and c['expiry'] == exp_date]
+    calls.sort(key=lambda c: c['strike'])
+    puts.sort(key=lambda c: c['strike'])
+    return fmt_chain_rows(calls), fmt_chain_rows(puts)
+
+@app.callback(
+    Output('chart-chain', 'figure'),
+    Input('dropdown-expiration', 'value'),
+    Input('radio-call-put', 'value'),
+    State('ticker-input', 'value'),
+)
+def update_chain_chart(exp_date, right, ticker):
+    fig = go.Figure()
+    fig.update_layout(title='Keine Daten', template='plotly_white', height=420)
+    if not ticker or not exp_date:
+        return fig
+    contracts = fetch_option_chain_with_greeks(ticker)
+    sel = [c for c in contracts if c['right'] == right and c['expiry'] == exp_date]
+    if not sel:
+        fig.update_layout(title=f'Keine {right}s fuer {exp_date}')
+        return fig
+    sel.sort(key=lambda c: c['strike'])
+    strikes = [c['strike'] for c in sel]
+    mids = [c['mid'] for c in sel]
+    fig = go.Figure()
+    fig.add_trace(go.Scatter(x=strikes, y=mids, mode='lines+markers', name='Mid Preis',
+                             line=dict(color='blue', width=2)))
+    fig.add_trace(go.Scatter(x=strikes, y=[c['iv'] * 100 for c in sel], mode='lines+markers',
+                             name='IV %', yaxis='y2', line=dict(color='orange', width=1, dash='dot')))
+    meta = get_meta(ticker)
+    if meta['spot']:
+        fig.add_vline(x=meta['spot'], line_dash='dash', line_color='grey', annotation_text='Spot')
+    fig.update_layout(title=f'{ticker} {right}s {exp_date}: Preis & IV vs Strike',
+                      template='plotly_white', height=420,
+                      yaxis=dict(title='Mid Preis'),
+                      yaxis2=dict(title='IV %', overlaying='y', side='right'),
+                      xaxis_title='Strike')
+    return fig
+
+@app.callback(
+    Output('chart-greeks', 'figure'),
+    Input('dropdown-expiration', 'value'),
+    Input('radio-call-put', 'value'),
+    State('ticker-input', 'value'),
+)
+def update_greeks_chart(exp_date, right, ticker):
+    fig = go.Figure()
+    fig.update_layout(title='Keine Daten', template='plotly_white', height=420)
+    if not ticker or not exp_date:
+        return fig
+    contracts = fetch_option_chain_with_greeks(ticker)
+    sel = [c for c in contracts if c['right'] == right and c['expiry'] == exp_date and c['delta'] is not None]
+    if not sel:
+        fig.update_layout(title=f'Keine {right}s mit Delta-Daten fuer {exp_date}')
+        return fig
+    sel.sort(key=lambda c: c['strike'])
+    strikes = [c['strike'] for c in sel]
+    deltas = [c['delta'] for c in sel]
+    gammas = [c['gamma'] for c in sel]
+    fig = go.Figure()
+    fig.add_trace(go.Scatter(x=strikes, y=deltas, mode='lines+markers', name='Delta',
+                             line=dict(color='green', width=2)))
+    fig.add_trace(go.Scatter(x=strikes, y=gammas, mode='lines+markers', name='Gamma',
+                             yaxis='y2', line=dict(color='red', width=2)))
+    meta = get_meta(ticker)
+    if meta['spot']:
+        fig.add_vline(x=meta['spot'], line_dash='dash', line_color='grey', annotation_text='Spot')
+    fig.update_layout(title=f'{ticker} {right}s {exp_date}: Delta & Gamma vs Strike (berechnet)',
+                      template='plotly_white', height=420,
+                      yaxis=dict(title='Delta'),
+                      yaxis2=dict(title='Gamma', overlaying='y', side='right'),
+                      xaxis_title='Strike')
+    return fig
+
+# ----------------- Broken Wing Butterfly Scan (Puts) -----------------
+def scan_broken_butterflies(puts, wing_a, wing_b):
+    """Scannt Put Broken Wing Butterflies: +1 Put K_high, -2 Puts K_mid, +1 Put K_low.
+    K_mid = K_high - wing_a Strikes, K_low = K_mid - wing_b Strikes."""
+    results = []
+    if not puts:
+        return results
+    puts = sorted(puts, key=lambda c: c['strike'])
+    n = len(puts)
+    for i in range(n - wing_a - wing_b):
+        c_high = puts[i + wing_a + wing_b]
+        c_mid = puts[i + wing_b]
+        c_low = puts[i]
+        k_high, k_mid, k_low = c_high['strike'], c_mid['strike'], c_low['strike']
+        debit = c_high['mid'] + c_low['mid'] - 2 * c_mid['mid']
+        # Payoff numerisch ueber S-Gitter
+        s_lo = k_low * 0.7
+        s_hi = k_high * 1.3
+        s_grid = np.linspace(s_lo, s_hi, 400)
+        payoff = (np.maximum(k_high - s_grid, 0) - 2 * np.maximum(k_mid - s_grid, 0)
+                  + np.maximum(k_low - s_grid, 0) - debit)
+        max_profit = float(payoff.max())
+        max_loss = float(payoff.min())
+        # Breakevens: Vorzeichenwechsel
+        bes = []
+        for j in range(len(s_grid) - 1):
+            if payoff[j] == 0:
+                bes.append(float(s_grid[j]))
+            elif payoff[j] * payoff[j + 1] < 0:
+                # lineare Interpolation
+                be = s_grid[j] + (0 - payoff[j]) * (s_grid[j + 1] - s_grid[j]) / (payoff[j + 1] - payoff[j])
+                bes.append(float(be))
+        rr = max_profit / abs(max_loss) if max_loss < 0 else (999 if max_profit > 0 else 0)
+        results.append({
+            'k_low': k_low, 'k_mid': k_mid, 'k_high': k_high,
+            'wing_up': k_high - k_mid, 'wing_low': k_mid - k_low,
+            'debit': round(debit, 2),
+            'max_profit': round(max_profit, 2),
+            'max_loss': round(max_loss, 2),
+            'be_low': round(bes[0], 2) if bes else None,
+            'be_high': round(bes[-1], 2) if len(bes) > 1 else None,
+            'rr': round(rr, 2),
+            '_payoff_s': s_grid, '_payoff': payoff,
+        })
+    return results
+
+@app.callback(
+    Output('chart-butterfly', 'figure'),
+    Output('table-butterfly', 'data'),
+    Input('bw-expiration-dropdown', 'value'),
+    Input('bw-wing-a-dropdown', 'value'),
+    Input('bw-wing-b-dropdown', 'value'),
+    State('ticker-input', 'value'),
+)
+def update_butterfly(exp_date, wing_a, wing_b, ticker):
+    empty_fig = go.Figure()
+    empty_fig.update_layout(title='Keine Daten', template='plotly_white', height=420)
+    if not ticker or not exp_date or not wing_a or not wing_b:
+        return empty_fig, []
+    try:
+        contracts = fetch_option_chain_with_greeks(ticker)
+        puts = [c for c in contracts if c['right'] == 'PUT' and c['expiry'] == exp_date]
+        results = scan_broken_butterflies(puts, wing_a, wing_b)
+        if not results:
+            empty_fig.update_layout(title=f'Keine Puts fuer {exp_date}')
+            return empty_fig, []
+        # Tabellendaten: beste Kandidaten nach R/R
+        table = sorted(results, key=lambda r: r['rr'], reverse=True)[:40]
+        table_rows = [{
+            'k_low': f"{r['k_low']:.2f}", 'k_mid': f"{r['k_mid']:.2f}", 'k_high': f"{r['k_high']:.2f}",
+            'wing_up': f"{r['wing_up']:.2f}", 'wing_low': f"{r['wing_low']:.2f}",
+            'debit': f"{r['debit']:.2f}", 'max_profit': f"{r['max_profit']:.2f}",
+            'max_loss': f"{r['max_loss']:.2f}",
+            'be_low': f"{r['be_low']:.2f}" if r['be_low'] is not None else '-',
+            'be_high': f"{r['be_high']:.2f}" if r['be_high'] is not None else '-',
+            'rr': f"{r['rr']:.2f}",
+        } for r in table]
+        # Payoff-Chart des besten Kandidaten
+        best = table[0]
+        fig = go.Figure()
+        fig.add_trace(go.Scatter(x=best['_payoff_s'], y=best['_payoff'], mode='lines',
+                                 name='Payoff bei Expiry', line=dict(color='blue', width=2),
+                                 fill='tozeroy'))
+        meta = get_meta(ticker)
+        for k, lbl, col in ((best['k_low'], 'K Low', 'green'), (best['k_mid'], 'K Mid', 'orange'),
+                            (best['k_high'], 'K High', 'red')):
+            fig.add_vline(x=k, line_dash='dot', line_color=col, annotation_text=lbl)
+        if meta['spot']:
+            fig.add_vline(x=meta['spot'], line_dash='dash', line_color='grey', annotation_text='Spot')
+        fig.add_hline(y=0, line_color='black', line_width=1)
+
+        # --- Butterfly-Kennzahlen (Net, Max Profit/Loss, Breakevens, Chance of Profit) ---
+        T = (datetime.strptime(exp_date, '%Y-%m-%d') - datetime.now()).total_seconds() / (365.0 * 24 * 3600)
+        r_free = meta.get('r', R_FREE)
+        spot = meta['spot']
+        # ATM-IV aus dem Put nahe am Spot
+        if puts:
+            atm = min(puts, key=lambda c: abs(c['strike'] - (spot or 0)))
+            sigma_atm = float(atm['iv']) if atm['iv'] is not None else 0.30
+        else:
+            sigma_atm = 0.30
+        k_low = best['k_low']; k_mid = best['k_mid']; k_high = best['k_high']
+        debit = best['debit']; max_profit = best['max_profit']; max_loss = best['max_loss']
+        be_low = best['be_low']; be_high = best['be_high']; rr = best['rr']
+        prob = 0.0
+        if spot is not None and T > 0 and sigma_atm > 0:
+            s_grid = np.linspace(k_low * 0.3, k_high * 2.5, 1000)
+            mu = np.log(spot) + (r_free - 0.5 * sigma_atm ** 2) * T
+            sd = sigma_atm * np.sqrt(T)
+            dz = (np.log(s_grid) - mu) / sd
+            dens = np.exp(-0.5 * dz ** 2) / (s_grid * sd * np.sqrt(2 * np.pi))
+            ds = s_grid[1] - s_grid[0]
+            payoff_wide = (np.maximum(k_high - s_grid, 0) - 2 * np.maximum(k_mid - s_grid, 0)
+                           + np.maximum(k_low - s_grid, 0) - debit)
+            prob = float(np.sum(dens[payoff_wide > 0]) * ds) if ds > 0 else 0.0
+        ann_text = (
+            f"Net Debit/Credit: {debit:+.2f}<br>"
+            f"Max Profit: {max_profit:.2f}<br>"
+            f"Max Loss: {max_loss:.2f}<br>"
+            f"Breakeven: {be_low if be_low is not None else '-'} / {be_high if be_high is not None else '-'}<br>"
+            f"Chance of Profit: {prob * 100:.1f}%"
+        )
+        fig.add_annotation(text=ann_text, xref='paper', yref='paper', x=0.02, y=0.98,
+                           showarrow=False, bgcolor='rgba(255,255,255,0.85)', font_size=11)
+        if be_low is not None:
+            fig.add_vline(x=be_low, line_dash='dot', line_color='orange', annotation_text=f'BE {be_low}')
+        if be_high is not None:
+            fig.add_vline(x=be_high, line_dash='dot', line_color='orange', annotation_text=f'BE {be_high}')
+
+        fig.update_layout(
+            title=(f'{ticker} Put Broken Wing Butterfly {exp_date} | '
+                   f"K {best['k_low']:.0f}/{best['k_mid']:.0f}/{best['k_high']:.0f} | "
+                   f"Debit {best['debit']:.2f} | MaxProf {best['max_profit']:.2f} | R/R {best['rr']:.2f}"),
+            xaxis_title='Underlying bei Expiry', yaxis_title='P/L',
+            template='plotly_white', height=450)
+        return fig, table_rows
+    except Exception:
+        return empty_fig, []
+
+@app.callback(
+    Output('spot-display', 'children'),
+    Input('ticker-input', 'value'),
+)
+def update_spot_display(ticker):
+    if not ticker:
+        return 'Aktie: -'
+    try:
+        meta = get_meta(ticker)
+        spot = meta['spot']
+        return f'Aktie: {spot:.2f}' if spot is not None else 'Aktie: -'
+    except Exception:
+        return 'Aktie: -'
+
+if __name__ == '__main__':
+    app.run(host='0.0.0.0', port=8053, debug=False)
