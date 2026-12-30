@@ -264,6 +264,16 @@ app.layout = dbc.Container([
                    'Debit = Mid(K_high) + Mid(K_low) - 2*Mid(K_mid). Scan ueber alle Strikes des Expirys.',
                    className='text-muted small'),
             dbc.Row([
+                dbc.Col([dbc.Label('Optionen zum Eröffnen (Anzahl):', html_for='bw-open'),
+                         dcc.Input(id='bw-open', type='number', value=4, min=0, step=1, style={'width': '100%'})], width=2),
+                dbc.Col([dbc.Label('Optionen zum Schließen (Anzahl):', html_for='bw-close'),
+                         dcc.Input(id='bw-close', type='number', value=4, min=0, step=1, style={'width': '100%'})], width=2),
+                dbc.Col([dbc.Label('Kosten je Option-Transaktion ($):', html_for='bw-fee'),
+                         dcc.Input(id='bw-fee', type='number', value=0.65, min=0, step=0.01, style={'width': '100%'})], width=3),
+                dbc.Col([dbc.Checkbox(id='bw-fee-toggle', label='Transaktionskosten berücksichtigen', value=True)],
+                        width=4),
+            ], className='mt-2 mb-2 align-items-end'),
+            dbc.Row([
                 dbc.Col([dcc.Graph(id='chart-butterfly')], width=12),
             ], className='mt-3'),
             dbc.Row([
@@ -311,6 +321,16 @@ app.layout = dbc.Container([
             ], className='mt-3'),
             html.P('Struktur: Put-Butterfly (Zentrum unter Spot) + Call-Butterfly (Zentrum ueber Spot). '
                    'Gewinn-Zelt zwischen den beiden Butterfly-Zentren.', className='text-muted small'),
+            dbc.Row([
+                dbc.Col([dbc.Label('Optionen zum Eröffnen (Anzahl):', html_for='db-open'),
+                         dcc.Input(id='db-open', type='number', value=8, min=0, step=1, style={'width': '100%'})], width=2),
+                dbc.Col([dbc.Label('Optionen zum Schließen (Anzahl):', html_for='db-close'),
+                         dcc.Input(id='db-close', type='number', value=8, min=0, step=1, style={'width': '100%'})], width=2),
+                dbc.Col([dbc.Label('Kosten je Option-Transaktion ($):', html_for='db-fee'),
+                         dcc.Input(id='db-fee', type='number', value=0.65, min=0, step=0.01, style={'width': '100%'})], width=3),
+                dbc.Col([dbc.Checkbox(id='db-fee-toggle', label='Transaktionskosten berücksichtigen', value=True)],
+                        width=4),
+            ], className='mt-2 mb-2 align-items-end'),
             dbc.Row([
                 dbc.Col([dcc.Graph(id='chart-double')], width=12),
             ], className='mt-3'),
@@ -593,9 +613,13 @@ def scan_double_butterflies(puts, calls, spot, wing_p, wing_c):
     Input('bw-expiration-dropdown', 'value'),
     Input('bw-wing-a-dropdown', 'value'),
     Input('bw-wing-b-dropdown', 'value'),
+    Input('bw-open', 'value'),
+    Input('bw-close', 'value'),
+    Input('bw-fee', 'value'),
+    Input('bw-fee-toggle', 'value'),
     State('ticker-input', 'value'),
 )
-def update_butterfly(exp_date, wing_a, wing_b, ticker):
+def update_butterfly(exp_date, wing_a, wing_b, n_open, n_close, fee, fee_on, ticker):
     empty_fig = go.Figure()
     empty_fig.update_layout(title='Keine Daten', template='plotly_white', height=420)
     if not ticker or not exp_date or not wing_a or not wing_b:
@@ -620,8 +644,11 @@ def update_butterfly(exp_date, wing_a, wing_b, ticker):
         } for r in table]
         # Payoff-Chart des besten Kandidaten
         best = table[0]
+        total_fee = float(((n_open or 0) + (n_close or 0)) * (fee or 0)) if fee_on else 0.0
+        fee_share = total_fee / 100.0
+        payoff_adj = best['_payoff'] - fee_share
         fig = go.Figure()
-        fig.add_trace(go.Scatter(x=best['_payoff_s'], y=best['_payoff'], mode='lines',
+        fig.add_trace(go.Scatter(x=best['_payoff_s'], y=payoff_adj, mode='lines',
                                  name='Payoff bei Expiry', line=dict(color='blue', width=2),
                                  fill='tozeroy'))
         meta = get_meta(ticker)
@@ -643,8 +670,16 @@ def update_butterfly(exp_date, wing_a, wing_b, ticker):
         else:
             sigma_atm = 0.30
         k_low = best['k_low']; k_mid = best['k_mid']; k_high = best['k_high']
-        debit = best['debit']; max_profit = best['max_profit']; max_loss = best['max_loss']
-        be_low = best['be_low']; be_high = best['be_high']; rr = best['rr']
+        debit = best['debit']
+        max_profit = float(payoff_adj.max()); max_loss = float(payoff_adj.min())
+        # Breakevens der adjustierten Kurve
+        many = []
+        for j in range(len(payoff_adj) - 1):
+            if payoff_adj[j] * payoff_adj[j + 1] < 0:
+                many.append(float(best['_payoff_s'][j] + (0 - payoff_adj[j]) * (best['_payoff_s'][j + 1] - best['_payoff_s'][j]) / (payoff_adj[j + 1] - payoff_adj[j])))
+        be_low = many[0] if many else None
+        be_high = many[-1] if len(many) > 1 else None
+        rr = max_profit / abs(max_loss) if max_loss < 0 else (999 if max_profit > 0 else 0)
         prob = 0.0
         if spot is not None and T > 0 and sigma_atm > 0:
             s_grid = np.linspace(k_low * 0.3, k_high * 2.5, 1000)
@@ -654,21 +689,22 @@ def update_butterfly(exp_date, wing_a, wing_b, ticker):
             dens = np.exp(-0.5 * dz ** 2) / (s_grid * sd * np.sqrt(2 * np.pi))
             ds = s_grid[1] - s_grid[0]
             payoff_wide = (np.maximum(k_high - s_grid, 0) - 2 * np.maximum(k_mid - s_grid, 0)
-                           + np.maximum(k_low - s_grid, 0) - debit)
+                           + np.maximum(k_low - s_grid, 0) - debit - fee_share)
             prob = float(np.sum(dens[payoff_wide > 0]) * ds) if ds > 0 else 0.0
         ann_text = (
             f"Net Debit/Credit: {debit:+.2f}<br>"
             f"Max Profit: {max_profit:.2f}<br>"
             f"Max Loss: {max_loss:.2f}<br>"
-            f"Breakeven: {be_low if be_low is not None else '-'} / {be_high if be_high is not None else '-'}<br>"
-            f"Chance of Profit: {prob * 100:.1f}%"
+            f"Breakeven: {f'{be_low:.2f}' if be_low is not None else '-'} / {f'{be_high:.2f}' if be_high is not None else '-'}<br>"
+            f"Chance of Profit: {prob * 100:.1f}%<br>"
+            f"Transaktionskosten: {total_fee:.2f} $ ({int((n_open or 0)+(n_close or 0))} × {fee or 0:.2f})"
         )
         fig.add_annotation(text=ann_text, xref='paper', yref='paper', x=0.02, y=0.98,
                            showarrow=False, bgcolor='rgba(255,255,255,0.85)', font_size=11)
         if be_low is not None:
-            fig.add_vline(x=be_low, line_dash='dot', line_color='orange', annotation_text=f'BE {be_low}')
+            fig.add_vline(x=be_low, line_dash='dot', line_color='orange', annotation_text=f'BE {be_low:.2f}')
         if be_high is not None:
-            fig.add_vline(x=be_high, line_dash='dot', line_color='orange', annotation_text=f'BE {be_high}')
+            fig.add_vline(x=be_high, line_dash='dot', line_color='orange', annotation_text=f'BE {be_high:.2f}')
 
         fig.update_layout(
             title=(f'{ticker} Put Broken Wing Butterfly {exp_date} | '
@@ -691,9 +727,13 @@ def update_butterfly(exp_date, wing_a, wing_b, ticker):
     Input('db-expiration-dropdown', 'value'),
     Input('db-wing-put-dropdown', 'value'),
     Input('db-wing-call-dropdown', 'value'),
+    Input('db-open', 'value'),
+    Input('db-close', 'value'),
+    Input('db-fee', 'value'),
+    Input('db-fee-toggle', 'value'),
     State('ticker-input', 'value'),
 )
-def update_double(exp_date, wing_p, wing_c, ticker):
+def update_double(exp_date, wing_p, wing_c, n_open, n_close, fee, fee_on, ticker):
     empty_fig = go.Figure()
     empty_fig.update_layout(title='Keine Daten', template='plotly_white', height=450)
     if not ticker or not exp_date or not wing_p or not wing_c:
@@ -718,8 +758,11 @@ def update_double(exp_date, wing_p, wing_c, ticker):
             'be_high': f"{r['be_high']:.2f}" if r['be_high'] is not None else '-', 'rr': f"{r['rr']:.2f}",
         } for r in table]
         best = table[0]
+        total_fee = float(((n_open or 0) + (n_close or 0)) * (fee or 0)) if fee_on else 0.0
+        fee_share = total_fee / 100.0
+        payoff_adj = best['_payoff'] - fee_share
         fig = go.Figure()
-        fig.add_trace(go.Scatter(x=best['_s'], y=best['_payoff'], mode='lines',
+        fig.add_trace(go.Scatter(x=best['_s'], y=payoff_adj, mode='lines',
                                  name='Payoff bei Expiry', line=dict(color='blue', width=2),
                                  fill='tozeroy'))
         for k, lbl, col in ((best['kp_low'], 'Kp Low', 'green'), (best['kp_mid'], 'Kp Mid', 'orange'),
@@ -744,15 +787,22 @@ def update_double(exp_date, wing_p, wing_c, ticker):
             payoff_wide = (np.maximum(best['kp_high'] - s_grid, 0) - 2 * np.maximum(best['kp_mid'] - s_grid, 0)
                            + np.maximum(best['kp_low'] - s_grid, 0) - best['debit']
                            + np.maximum(s_grid - best['kc_low'], 0) - 2 * np.maximum(s_grid - best['kc_mid'], 0)
-                           + np.maximum(s_grid - best['kc_high'], 0) - best['debit'])
+                           + np.maximum(s_grid - best['kc_high'], 0) - best['debit'] - fee_share)
             prob = float(np.sum(dens[payoff_wide > 0]) * ds) if ds > 0 else 0.0
+        many = []
+        for j in range(len(payoff_adj) - 1):
+            if payoff_adj[j] * payoff_adj[j + 1] < 0:
+                many.append(float(best['_s'][j] + (0 - payoff_adj[j]) * (best['_s'][j + 1] - best['_s'][j]) / (payoff_adj[j + 1] - payoff_adj[j])))
+        be_low_adj = many[0] if many else None
+        be_high_adj = many[-1] if len(many) > 1 else None
         ann_text = (
             f"Net Debit/Credit: {best['debit']:+.2f}<br>"
-            f"Max Profit: {best['max_profit']:.2f}<br>"
-            f"Max Loss: {best['max_loss']:.2f}<br>"
-            f"Breakeven: {best['be_low'] if best['be_low'] is not None else '-'} / "
-            f"{best['be_high'] if best['be_high'] is not None else '-'}.<br>"
-            f"Chance of Profit: {prob * 100:.1f}%"
+            f"Max Profit: {float(payoff_adj.max()):.2f}<br>"
+            f"Max Loss: {float(payoff_adj.min()):.2f}<br>"
+            f"Breakeven: {f'{be_low_adj:.2f}' if be_low_adj is not None else '-'} / "
+            f"{f'{be_high_adj:.2f}' if be_high_adj is not None else '-'}.<br>"
+            f"Chance of Profit: {prob * 100:.1f}%<br>"
+            f"Transaktionskosten: {total_fee:.2f} $ ({int((n_open or 0)+(n_close or 0))} × {fee or 0:.2f})"
         )
         fig.add_annotation(text=ann_text, xref='paper', yref='paper', x=0.02, y=0.98,
                            showarrow=False, bgcolor='rgba(255,255,255,0.85)', font_size=11)
