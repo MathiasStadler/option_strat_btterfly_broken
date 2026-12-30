@@ -222,6 +222,45 @@ app.layout = dbc.Container([
                     style_header={'fontWeight': 'bold'})], width=12),
             ], className='mt-3'),
         ]),
+        dbc.Tab(label='🦋🦋 Double Butterfly', tab_id='tab-double', children=[
+            dbc.Row([
+                dbc.Col([dbc.Label('Expiration:', html_for='db-expiration-dropdown', width='auto'),
+                         dcc.Dropdown(id='db-expiration-dropdown', options=INITIAL_EXPIRY_OPTIONS,
+                                      value=INITIAL_META['expiries'][0] if INITIAL_META['expiries'] else None,
+                                      placeholder='Expiration', clearable=False)], width=4),
+                dbc.Col([dbc.Label('Put-Flügel Breite (Strikes):', html_for='db-wing-put-dropdown', width='auto'),
+                         dcc.Dropdown(id='db-wing-put-dropdown', options=WING_OPTIONS, value=2, clearable=False)], width=4),
+                dbc.Col([dbc.Label('Call-Flügel Breite (Strikes):', html_for='db-wing-call-dropdown', width='auto'),
+                         dcc.Dropdown(id='db-wing-call-dropdown', options=WING_OPTIONS, value=2, clearable=False)], width=4),
+            ], className='mt-3'),
+            html.P('Struktur: Put-Butterfly (Zentrum unter Spot) + Call-Butterfly (Zentrum ueber Spot). '
+                   'Gewinn-Zelt zwischen den beiden Butterfly-Zentren.', className='text-muted small'),
+            dbc.Row([
+                dbc.Col([dcc.Graph(id='chart-double')], width=12),
+            ], className='mt-3'),
+            dbc.Row([
+                dbc.Col([dash_table.DataTable(
+                    id='table-double',
+                    columns=[
+                        {'name': 'Put K Low', 'id': 'put_k_low'},
+                        {'name': 'Put K Mid', 'id': 'put_k_mid'},
+                        {'name': 'Put K High', 'id': 'put_k_high'},
+                        {'name': 'Call K Low', 'id': 'call_k_low'},
+                        {'name': 'Call K Mid', 'id': 'call_k_mid'},
+                        {'name': 'Call K High', 'id': 'call_k_high'},
+                        {'name': 'Debit', 'id': 'debit'},
+                        {'name': 'Max Profit', 'id': 'max_profit'},
+                        {'name': 'Max Loss', 'id': 'max_loss'},
+                        {'name': 'BE Low', 'id': 'be_low'},
+                        {'name': 'BE High', 'id': 'be_high'},
+                        {'name': 'R/R', 'id': 'rr'},
+                    ],
+                    data=[], page_size=15, sort_action='native',
+                    style_table={'overflowX': 'auto'},
+                    style_cell={'textAlign': 'left', 'padding': '5px'},
+                    style_header={'fontWeight': 'bold'})], width=12),
+            ], className='mt-3'),
+        ]),
     ], className='mb-4'),
 
     # Footer
@@ -242,6 +281,8 @@ app.layout = dbc.Container([
     Output('dropdown-expiration', 'value'),
     Output('bw-expiration-dropdown', 'options'),
     Output('bw-expiration-dropdown', 'value'),
+    Output('db-expiration-dropdown', 'options'),
+    Output('db-expiration-dropdown', 'value'),
     Input('ticker-input', 'value'),
     Input('btn-refresh', 'n_clicks'),
     State('ticker-input', 'value'),
@@ -271,9 +312,9 @@ def load_ticker_data(ticker, n_clicks, state_ticker):
             ])], color=c, outline=True, className='h-100'), width=3, className='mb-2')
             for t, v, c in cards
         ])
-        return kpis, exp_opts, first_exp, exp_opts, first_exp
+        return kpis, exp_opts, first_exp, exp_opts, first_exp, exp_opts, first_exp
     except Exception:
-        return [], [], None, [], None
+        return [], [], None, [], None, [], None
 
 @app.callback(
     Output('table-calls', 'data'),
@@ -406,6 +447,62 @@ def scan_broken_butterflies(puts, wing_a, wing_b):
         })
     return results
 
+
+def scan_double_butterflies(puts, calls, spot, wing_p, wing_c):
+    """Scannt Double Butterflies: Put-Butterfly (Zentrum unter Spot) + Call-Butterfly (Zentrum ueber Spot).
+    Beide mit gleichen Fluegelbreiten in Strike-Schritten (wing_p / wing_c).
+    """
+    results = []
+    if not puts or not calls or not spot:
+        return results
+    puts = sorted(puts, key=lambda c: c['strike'])
+    calls = sorted(calls, key=lambda c: c['strike'])
+    for ip in range(len(puts)):
+        p_mid = puts[ip]
+        if p_mid['strike'] >= spot or ip - wing_p < 0 or ip + wing_p >= len(puts):
+            continue
+        p_low, p_mid_c, p_high = puts[ip - wing_p], puts[ip], puts[ip + wing_p]
+        if not (p_low['strike'] < p_mid_c['strike'] < p_high['strike']):
+            continue
+        debit_p = p_low['mid'] + p_high['mid'] - 2 * p_mid_c['mid']
+        for ic in range(len(calls)):
+            c_mid = calls[ic]
+            if c_mid['strike'] <= spot or ic - wing_c < 0 or ic + wing_c >= len(calls):
+                continue
+            c_low, c_mid_c, c_high = calls[ic - wing_c], calls[ic], calls[ic + wing_c]
+            if not (c_low['strike'] < c_mid_c['strike'] < c_high['strike']):
+                continue
+            debit_c = c_low['mid'] + c_high['mid'] - 2 * c_mid_c['mid']
+            debit = debit_p + debit_c
+            s_lo = p_low['strike'] * 0.7
+            s_hi = c_high['strike'] * 1.3
+            s_grid = np.linspace(s_lo, s_hi, 600)
+            payoff = (np.maximum(p_high['strike'] - s_grid, 0)
+                      - 2 * np.maximum(p_mid_c['strike'] - s_grid, 0)
+                      + np.maximum(p_low['strike'] - s_grid, 0)
+                      + np.maximum(s_grid - c_low['strike'], 0)
+                      - 2 * np.maximum(s_grid - c_mid_c['strike'], 0)
+                      + np.maximum(s_grid - c_high['strike'], 0)
+                      - debit)
+            max_profit = float(payoff.max()); max_loss = float(payoff.min())
+            bes = []
+            for j in range(len(s_grid) - 1):
+                if payoff[j] == 0:
+                    bes.append(float(s_grid[j]))
+                elif payoff[j] * payoff[j + 1] < 0:
+                    bes.append(float(s_grid[j] + (0 - payoff[j]) * (s_grid[j + 1] - s_grid[j]) / (payoff[j + 1] - payoff[j])))
+            rr = max_profit / abs(max_loss) if max_loss < 0 else (999 if max_profit > 0 else 0)
+            results.append({
+                'kp_low': p_low['strike'], 'kp_mid': p_mid_c['strike'], 'kp_high': p_high['strike'],
+                'kc_low': c_low['strike'], 'kc_mid': c_mid_c['strike'], 'kc_high': c_high['strike'],
+                'debit': round(debit, 2), 'max_profit': round(max_profit, 2), 'max_loss': round(max_loss, 2),
+                'be_low': round(bes[0], 2) if bes else None,
+                'be_high': round(bes[-1], 2) if len(bes) > 1 else None,
+                'rr': round(rr, 2), '_s': s_grid, '_payoff': payoff,
+            })
+    return results
+
+
 @app.callback(
     Output('chart-butterfly', 'figure'),
     Output('table-butterfly', 'data'),
@@ -498,6 +595,95 @@ def update_butterfly(exp_date, wing_a, wing_b, ticker):
         return fig, table_rows
     except Exception:
         return empty_fig, []
+
+
+
+@app.callback(
+    Output('chart-double', 'figure'),
+    Output('table-double', 'data'),
+    Input('db-expiration-dropdown', 'value'),
+    Input('db-wing-put-dropdown', 'value'),
+    Input('db-wing-call-dropdown', 'value'),
+    State('ticker-input', 'value'),
+)
+def update_double(exp_date, wing_p, wing_c, ticker):
+    empty_fig = go.Figure()
+    empty_fig.update_layout(title='Keine Daten', template='plotly_white', height=450)
+    if not ticker or not exp_date or not wing_p or not wing_c:
+        return empty_fig, []
+    try:
+        contracts = fetch_option_chain_with_greeks(ticker)
+        meta = get_meta(ticker)
+        spot = meta['spot']
+        puts = [c for c in contracts if c['right'] == 'PUT' and c['expiry'] == exp_date]
+        calls = [c for c in contracts if c['right'] == 'CALL' and c['expiry'] == exp_date]
+        results = scan_double_butterflies(puts, calls, spot, wing_p, wing_c)
+        if not results:
+            empty_fig.update_layout(title=f'Keine Double Butterfly fuer {exp_date}')
+            return empty_fig, []
+        table = sorted(results, key=lambda r: r['max_profit'], reverse=True)[:40]
+        table_rows = [{
+            'Put K Low': str(r['kp_low']), 'Put K Mid': str(r['kp_mid']),
+            'Put K High': str(r['kp_high']), 'Call K Low': str(r['kc_low']),
+            'Call K Mid': str(r['kc_mid']), 'Call K High': str(r['kc_high']),
+            'Debit': f"{r['debit']:.2f}", 'Max Profit': f"{r['max_profit']:.2f}",
+            'Max Loss': f"{r['max_loss']:.2f}", 'BE Low': str(r['be_low']) if r['be_low'] is not None else '-',
+            'BE High': str(r['be_high']) if r['be_high'] is not None else '-', 'R/R': f"{r['rr']:.2f}",
+        } for r in table]
+        best = table[0]
+        fig = go.Figure()
+        fig.add_trace(go.Scatter(x=best['_s'], y=best['_payoff'], mode='lines',
+                                 name='Payoff bei Expiry', line=dict(color='blue', width=2),
+                                 fill='tozeroy'))
+        for k, lbl, col in ((best['kp_low'], 'Kp Low', 'green'), (best['kp_mid'], 'Kp Mid', 'orange'),
+                            (best['kp_high'], 'Kp High', 'red'), (best['kc_low'], 'Kc Low', 'green'),
+                            (best['kc_mid'], 'Kc Mid', 'orange'), (best['kc_high'], 'Kc High', 'red')):
+            fig.add_vline(x=k, line_dash='dot', line_color=col, annotation_text=lbl)
+        if spot:
+            fig.add_vline(x=spot, line_dash='dash', line_color='grey', annotation_text='Spot')
+        fig.add_hline(y=0, line_color='black', line_width=1)
+        T = (datetime.strptime(exp_date, '%Y-%m-%d') - datetime.now()).total_seconds() / (365.0 * 24 * 3600)
+        r_free = meta.get('r', R_FREE)
+        all_exp = puts + calls
+        atm = min(all_exp, key=lambda c: abs(c['strike'] - (spot or 0)))
+        sigma_atm = float(atm['iv']) if atm['iv'] is not None else 0.30
+        if spot and T > 0 and sigma_atm > 0:
+            s_grid = np.linspace(best['kp_low'] * 0.3, best['kc_high'] * 2.5, 1000)
+            mu = np.log(spot) + (r_free - 0.5 * sigma_atm ** 2) * T
+            sd = sigma_atm * np.sqrt(T)
+            dz = (np.log(s_grid) - mu) / sd
+            dens = np.exp(-0.5 * dz ** 2) / (s_grid * sd * np.sqrt(2 * np.pi))
+            ds = s_grid[1] - s_grid[0]
+            payoff_wide = (np.maximum(best['kp_high'] - s_grid, 0) - 2 * np.maximum(best['kp_mid'] - s_grid, 0)
+                           + np.maximum(best['kp_low'] - s_grid, 0) - best['debit']
+                           + np.maximum(s_grid - best['kc_low'], 0) - 2 * np.maximum(s_grid - best['kc_mid'], 0)
+                           + np.maximum(s_grid - best['kc_high'], 0) - best['debit'])
+            prob = float(np.sum(dens[payoff_wide > 0]) * ds) if ds > 0 else 0.0
+        ann_text = (
+            f"Net Debit/Credit: {best['debit']:+.2f}<br>"
+            f"Max Profit: {best['max_profit']:.2f}<br>"
+            f"Max Loss: {best['max_loss']:.2f}<br>"
+            f"Breakeven: {best['be_low'] if best['be_low'] is not None else '-'} / "
+            f"{best['be_high'] if best['be_high'] is not None else '-'}.<br>"
+            f"Chance of Profit: {prob * 100:.1f}%"
+        )
+        fig.add_annotation(text=ann_text, xref='paper', yref='paper', x=0.02, y=0.98,
+                           showarrow=False, bgcolor='rgba(255,255,255,0.85)', font_size=11)
+        if best['be_low'] is not None:
+            fig.add_vline(x=best['be_low'], line_dash='dot', line_color='orange', annotation_text=f'BE {best["be_low"]}')
+        if best['be_high'] is not None:
+            fig.add_vline(x=best['be_high'], line_dash='dot', line_color='orange', annotation_text=f'BE {best["be_high"]}')
+        fig.update_layout(
+            title=(f'{ticker} Double Butterfly {exp_date} | '
+                   f"Put-Fly Kp {best['kp_low']:.0f}/{best['kp_mid']:.0f}/{best['kp_high']:.0f} | "
+                   f"Call-Fly Kc {best['kc_low']:.0f}/{best['kc_mid']:.0f}/{best['kc_high']:.0f} | "
+                   f"Debit {best['debit']:.2f} | MaxProf {best['max_profit']:.2f} | R/R {best['rr']:.2f}"),
+            xaxis_title='Underlying bei Expiry', yaxis_title='P/L',
+            template='plotly_white', height=450)
+        return fig, table_rows
+    except Exception:
+        return empty_fig, []
+
 
 @app.callback(
     Output('spot-display', 'children'),
