@@ -184,6 +184,23 @@ def fmt_combined_chain_rows(calls, puts):
         })
     return rows
 
+
+def legs_chain_rows(contracts, exp_date, legs):
+    """Gibt die Legs (Strike -> Leg-Beschriftung) im Format der Optionen-Kette zurueck.
+    legs: list of (strike, label), z.B. [(480.0, '+1 Put'), (490.0, '-2 Puts')].
+    """
+    calls = [c for c in contracts if c['right'] == 'CALL' and c['expiry'] == exp_date]
+    puts = [c for c in contracts if c['right'] == 'PUT' and c['expiry'] == exp_date]
+    strikes = {round(float(k), 2) for k, _ in legs}
+    calls = [c for c in calls if round(float(c['strike']), 2) in strikes]
+    puts = [c for c in puts if round(float(c['strike']), 2) in strikes]
+    chain = fmt_combined_chain_rows(calls, puts)
+    label_by_strike = {round(float(k), 2): lbl for k, lbl in legs}
+    for row in chain:
+        row['leg'] = label_by_strike.get(round(float(row['strike']), 2), '')
+    return chain
+
+
 app.layout = dbc.Container([
     # Header
     dbc.Row([
@@ -270,6 +287,16 @@ app.layout = dbc.Container([
                     style_cell={'textAlign': 'left', 'padding': '5px'},
                     style_header={'fontWeight': 'bold'})], width=12),
             ], className='mt-3'),
+            dbc.Row([
+                dbc.Col([html.H5('Gefundene Optionen (beste Strategie)', className='mt-3'),
+                         dash_table.DataTable(
+                             id='table-butterfly-legs',
+                             columns=[{'name': 'Leg', 'id': 'leg'}] + chain_table_columns(),
+                             data=[], page_size=10,
+                             style_table={'overflowX': 'auto'},
+                             style_cell={'textAlign': 'center', 'padding': '5px'},
+                             style_header={'fontWeight': 'bold'})], width=12),
+            ], className='mt-2'),
         ]),
         dbc.Tab(label='🦋🦋 Double Butterfly', tab_id='tab-double', children=[
             dbc.Row([
@@ -309,6 +336,16 @@ app.layout = dbc.Container([
                     style_cell={'textAlign': 'left', 'padding': '5px'},
                     style_header={'fontWeight': 'bold'})], width=12),
             ], className='mt-3'),
+            dbc.Row([
+                dbc.Col([html.H5('Gefundene Optionen (beste Strategie)', className='mt-3'),
+                         dash_table.DataTable(
+                             id='table-double-legs',
+                             columns=[{'name': 'Leg', 'id': 'leg'}] + chain_table_columns(),
+                             data=[], page_size=12,
+                             style_table={'overflowX': 'auto'},
+                             style_cell={'textAlign': 'center', 'padding': '5px'},
+                             style_header={'fontWeight': 'bold'})], width=12),
+            ], className='mt-2'),
         ]),
     ], className='mb-4'),
 
@@ -552,6 +589,7 @@ def scan_double_butterflies(puts, calls, spot, wing_p, wing_c):
 @app.callback(
     Output('chart-butterfly', 'figure'),
     Output('table-butterfly', 'data'),
+    Output('table-butterfly-legs', 'data'),
     Input('bw-expiration-dropdown', 'value'),
     Input('bw-wing-a-dropdown', 'value'),
     Input('bw-wing-b-dropdown', 'value'),
@@ -561,14 +599,14 @@ def update_butterfly(exp_date, wing_a, wing_b, ticker):
     empty_fig = go.Figure()
     empty_fig.update_layout(title='Keine Daten', template='plotly_white', height=420)
     if not ticker or not exp_date or not wing_a or not wing_b:
-        return empty_fig, []
+        return empty_fig, [], []
     try:
         contracts = fetch_option_chain_with_greeks(ticker)
         puts = [c for c in contracts if c['right'] == 'PUT' and c['expiry'] == exp_date]
         results = scan_broken_butterflies(puts, wing_a, wing_b)
         if not results:
             empty_fig.update_layout(title=f'Keine Puts fuer {exp_date}')
-            return empty_fig, []
+            return empty_fig, [], []
         # Tabellendaten: beste Kandidaten nach R/R
         table = sorted(results, key=lambda r: r['rr'], reverse=True)[:40]
         table_rows = [{
@@ -638,15 +676,18 @@ def update_butterfly(exp_date, wing_a, wing_b, ticker):
                    f"Debit {best['debit']:.2f} | MaxProf {best['max_profit']:.2f} | R/R {best['rr']:.2f}"),
             xaxis_title='Underlying bei Expiry', yaxis_title='P/L',
             template='plotly_white', height=450)
-        return fig, table_rows
+        legs_rows = legs_chain_rows(contracts, exp_date, [
+            (best['k_low'], '+1 Put'), (best['k_mid'], '-2 Puts'), (best['k_high'], '+1 Put')])
+        return fig, table_rows, legs_rows
     except Exception:
-        return empty_fig, []
+        return empty_fig, [], []
 
 
 
 @app.callback(
     Output('chart-double', 'figure'),
     Output('table-double', 'data'),
+    Output('table-double-legs', 'data'),
     Input('db-expiration-dropdown', 'value'),
     Input('db-wing-put-dropdown', 'value'),
     Input('db-wing-call-dropdown', 'value'),
@@ -656,7 +697,7 @@ def update_double(exp_date, wing_p, wing_c, ticker):
     empty_fig = go.Figure()
     empty_fig.update_layout(title='Keine Daten', template='plotly_white', height=450)
     if not ticker or not exp_date or not wing_p or not wing_c:
-        return empty_fig, []
+        return empty_fig, [], []
     try:
         contracts = fetch_option_chain_with_greeks(ticker)
         meta = get_meta(ticker)
@@ -666,15 +707,15 @@ def update_double(exp_date, wing_p, wing_c, ticker):
         results = scan_double_butterflies(puts, calls, spot, wing_p, wing_c)
         if not results:
             empty_fig.update_layout(title=f'Keine Double Butterfly fuer {exp_date}')
-            return empty_fig, []
+            return empty_fig, [], []
         table = sorted(results, key=lambda r: r['max_profit'], reverse=True)[:40]
         table_rows = [{
-            'Put K Low': str(r['kp_low']), 'Put K Mid': str(r['kp_mid']),
-            'Put K High': str(r['kp_high']), 'Call K Low': str(r['kc_low']),
-            'Call K Mid': str(r['kc_mid']), 'Call K High': str(r['kc_high']),
-            'Debit': f"{r['debit']:.2f}", 'Max Profit': f"{r['max_profit']:.2f}",
-            'Max Loss': f"{r['max_loss']:.2f}", 'BE Low': str(r['be_low']) if r['be_low'] is not None else '-',
-            'BE High': str(r['be_high']) if r['be_high'] is not None else '-', 'R/R': f"{r['rr']:.2f}",
+            'put_k_low': f"{r['kp_low']:.2f}", 'put_k_mid': f"{r['kp_mid']:.2f}",
+            'put_k_high': f"{r['kp_high']:.2f}", 'call_k_low': f"{r['kc_low']:.2f}",
+            'call_k_mid': f"{r['kc_mid']:.2f}", 'call_k_high': f"{r['kc_high']:.2f}",
+            'debit': f"{r['debit']:.2f}", 'max_profit': f"{r['max_profit']:.2f}",
+            'max_loss': f"{r['max_loss']:.2f}", 'be_low': f"{r['be_low']:.2f}" if r['be_low'] is not None else '-',
+            'be_high': f"{r['be_high']:.2f}" if r['be_high'] is not None else '-', 'rr': f"{r['rr']:.2f}",
         } for r in table]
         best = table[0]
         fig = go.Figure()
@@ -726,9 +767,12 @@ def update_double(exp_date, wing_p, wing_c, ticker):
                    f"Debit {best['debit']:.2f} | MaxProf {best['max_profit']:.2f} | R/R {best['rr']:.2f}"),
             xaxis_title='Underlying bei Expiry', yaxis_title='P/L',
             template='plotly_white', height=450)
-        return fig, table_rows
+        legs_rows = legs_chain_rows(contracts, exp_date, [
+            (best['kp_low'], '+1 Put'), (best['kp_mid'], '-2 Puts'), (best['kp_high'], '+1 Put'),
+            (best['kc_low'], '+1 Call'), (best['kc_mid'], '-2 Calls'), (best['kc_high'], '+1 Call')])
+        return fig, table_rows, legs_rows
     except Exception:
-        return empty_fig, []
+        return empty_fig, [], []
 
 
 @app.callback(
