@@ -94,15 +94,23 @@ WING_OPTIONS = [{'label': str(i), 'value': i} for i in range(1, 9)]
 app = Dash(__name__, external_stylesheets=[dbc.themes.BOOTSTRAP], suppress_callback_exceptions=True)
 
 def chain_table_columns():
+    """TWS-artige kombinierte Tabelle: Calls links, Strike in der Mitte, Puts rechts."""
     return [
-        {'name': 'Strike', 'id': 'strike'},
-        {'name': 'Last', 'id': 'price'},
-        {'name': 'Mid', 'id': 'mid'},
-        {'name': 'IV', 'id': 'iv'},
-        {'name': 'Delta', 'id': 'delta'},
-        {'name': 'Gamma', 'id': 'gamma'},
-        {'name': 'Volume', 'id': 'volume'},
-        {'name': 'OI', 'id': 'oi'},
+        {'name': 'Call Bid', 'id': 'c_bid'},
+        {'name': 'Call Ask', 'id': 'c_ask'},
+        {'name': 'Call Vol', 'id': 'c_vol'},
+        {'name': 'Call OI', 'id': 'c_oi'},
+        {'name': 'Call IV', 'id': 'c_iv'},
+        {'name': 'Call Delta', 'id': 'c_delta'},
+        {'name': 'Call Gamma', 'id': 'c_gamma'},
+        {'name': 'STRIKE', 'id': 'strike'},
+        {'name': 'Put Bid', 'id': 'p_bid'},
+        {'name': 'Put Ask', 'id': 'p_ask'},
+        {'name': 'Put Vol', 'id': 'p_vol'},
+        {'name': 'Put OI', 'id': 'p_oi'},
+        {'name': 'Put IV', 'id': 'p_iv'},
+        {'name': 'Put Delta', 'id': 'p_delta'},
+        {'name': 'Put Gamma', 'id': 'p_gamma'},
     ]
 
 def _safe_int(v):
@@ -127,6 +135,52 @@ def fmt_chain_rows(contracts):
             'gamma': f"{c['gamma']:.6f}" if c['gamma'] is not None else '-',
             'volume': _safe_int(c['volume']),
             'oi': _safe_int(c['openInterest']),
+        })
+    return rows
+
+
+def _fmt_opt(c, key, fmt):
+    if c is None:
+        return '-'
+    v = c.get(key)
+    if v is None:
+        return '-'
+    try:
+        if isinstance(v, float) and math.isnan(v):
+            return '-'
+        return fmt.format(v)
+    except (TypeError, ValueError):
+        return '-'
+
+
+def fmt_combined_chain_rows(calls, puts):
+    """Kombiniert Calls und Puts je Strike zu einer TWS-artigen Zeile."""
+    by_strike = {}
+    for c in calls:
+        by_strike.setdefault(c['strike'], {})['call'] = c
+    for p in puts:
+        by_strike.setdefault(p['strike'], {})['put'] = p
+    rows = []
+    for strike in sorted(by_strike):
+        e = by_strike[strike]
+        c = e.get('call')
+        p = e.get('put')
+        rows.append({
+            'strike': f"{strike:.2f}",
+            'c_bid': _fmt_opt(c, 'bid', '{:.2f}'),
+            'c_ask': _fmt_opt(c, 'ask', '{:.2f}'),
+            'c_vol': _safe_int(c['volume']) if c else 0,
+            'c_oi': _safe_int(c['openInterest']) if c else 0,
+            'c_iv': _fmt_opt(c, 'iv', '{:.1%}') if c else '-',
+            'c_delta': _fmt_opt(c, 'delta', '{:.4f}'),
+            'c_gamma': _fmt_opt(c, 'gamma', '{:.6f}'),
+            'p_bid': _fmt_opt(p, 'bid', '{:.2f}'),
+            'p_ask': _fmt_opt(p, 'ask', '{:.2f}'),
+            'p_vol': _safe_int(p['volume']) if p else 0,
+            'p_oi': _safe_int(p['openInterest']) if p else 0,
+            'p_iv': _fmt_opt(p, 'iv', '{:.1%}') if p else '-',
+            'p_delta': _fmt_opt(p, 'delta', '{:.4f}'),
+            'p_gamma': _fmt_opt(p, 'gamma', '{:.6f}'),
         })
     return rows
 
@@ -165,16 +219,11 @@ app.layout = dbc.Container([
                                         value='CALL', inline=True)], width=4),
             ], className='mt-3'),
             dbc.Row([
-                dbc.Col([dash_table.DataTable(id='table-calls', columns=chain_table_columns(), data=[],
-                                               page_size=12, sort_action='native',
+                dbc.Col([dash_table.DataTable(id='table-chain', columns=chain_table_columns(), data=[],
+                                               page_size=15, sort_action='native',
                                                style_table={'overflowX': 'auto'},
-                                               style_cell={'textAlign': 'left', 'padding': '5px'},
-                                               style_header={'fontWeight': 'bold'})], width=6),
-                dbc.Col([dash_table.DataTable(id='table-puts', columns=chain_table_columns(), data=[],
-                                               page_size=12, sort_action='native',
-                                               style_table={'overflowX': 'auto'},
-                                               style_cell={'textAlign': 'left', 'padding': '5px'},
-                                               style_header={'fontWeight': 'bold'})], width=6),
+                                               style_cell={'textAlign': 'center', 'padding': '5px'},
+                                               style_header={'fontWeight': 'bold'})], width=12),
             ], className='mt-3 mb-4'),
             dbc.Row([
                 dbc.Col([dcc.Graph(id='chart-chain')], width=6),
@@ -317,20 +366,17 @@ def load_ticker_data(ticker, n_clicks, state_ticker):
         return [], [], None, [], None, [], None
 
 @app.callback(
-    Output('table-calls', 'data'),
-    Output('table-puts', 'data'),
+    Output('table-chain', 'data'),
     Input('dropdown-expiration', 'value'),
     State('ticker-input', 'value'),
 )
 def update_tables(exp_date, ticker):
     if not ticker or not exp_date:
-        return [], []
+        return []
     contracts = fetch_option_chain_with_greeks(ticker)
     calls = [c for c in contracts if c['right'] == 'CALL' and c['expiry'] == exp_date]
     puts = [c for c in contracts if c['right'] == 'PUT' and c['expiry'] == exp_date]
-    calls.sort(key=lambda c: c['strike'])
-    puts.sort(key=lambda c: c['strike'])
-    return fmt_chain_rows(calls), fmt_chain_rows(puts)
+    return fmt_combined_chain_rows(calls, puts)
 
 @app.callback(
     Output('chart-chain', 'figure'),
