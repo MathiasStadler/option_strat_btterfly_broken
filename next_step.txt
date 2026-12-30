@@ -1,0 +1,7 @@
+add spread abstand
+anzahl optionen auf jeder seite
+call oder put optionen
+
+anzeige der dte
+ errechnung der profit und loss
+ 

@@ -94,15 +94,16 @@ WING_OPTIONS = [{'label': str(i), 'value': i} for i in range(1, 9)]
 app = Dash(__name__, external_stylesheets=[dbc.themes.BOOTSTRAP], suppress_callback_exceptions=True)
 
 def chain_table_columns():
-    """TWS-artige kombinierte Tabelle: Calls links, Strike in der Mitte, Puts rechts."""
+    """TWS-artige kombinierte Tabelle: Calls links (Spalten von der Strike-Spalte aus gespiegelt),
+    Strike einmalig in der Mitte, Puts rechts (identische Spaltenreihenfolge)."""
     return [
-        {'name': 'Call Bid', 'id': 'c_bid'},
-        {'name': 'Call Ask', 'id': 'c_ask'},
-        {'name': 'Call Vol', 'id': 'c_vol'},
-        {'name': 'Call OI', 'id': 'c_oi'},
-        {'name': 'Call IV', 'id': 'c_iv'},
-        {'name': 'Call Delta', 'id': 'c_delta'},
         {'name': 'Call Gamma', 'id': 'c_gamma'},
+        {'name': 'Call Delta', 'id': 'c_delta'},
+        {'name': 'Call IV', 'id': 'c_iv'},
+        {'name': 'Call OI', 'id': 'c_oi'},
+        {'name': 'Call Vol', 'id': 'c_vol'},
+        {'name': 'Call Ask', 'id': 'c_ask'},
+        {'name': 'Call Bid', 'id': 'c_bid'},
         {'name': 'STRIKE', 'id': 'strike'},
         {'name': 'Put Bid', 'id': 'p_bid'},
         {'name': 'Put Ask', 'id': 'p_ask'},
